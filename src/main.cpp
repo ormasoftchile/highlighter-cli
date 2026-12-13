@@ -63,7 +63,7 @@ void print_usage(std::FILE* out) {
                  "  highlight-cli --window <regex> --where <selector> --duration <ms>\n"
                  "                [--style border|glow|dim|spotlight] [--label <text>]\n"
                  "                [--color RRGGBB] [--opacity 0..1] [--rect x,y,w,h]\n"
-                 "                [--no-animation] [--pulse]\n"
+                 "                [--no-animation] [--pulse] [--wait-visible]\n"
                  "  highlight-cli --window <regex> --where <selector> --probe [--json]\n"
                  "  highlight-cli --rect x,y,w,h --probe [--json]\n"
                  "  highlight-cli --clear\n"
@@ -83,6 +83,8 @@ void print_usage(std::FILE* out) {
                  "  --clear            remove any highlight this tool is showing\n"
                  "  --no-animation     disable fade in/out and pulse\n"
                  "  --pulse            gentle pulsing of the border/glow\n"
+                 "  --wait-visible     return only once the overlay is on screen;\n"
+                 "                     guards --duration 0 against racing a screenshot\n"
                  "\n"
                  "exit codes: 0 ok | 2 bad arguments | 3 no window matched |\n"
                  "            4 no element matched | 5 rendering/runtime failure");
@@ -103,6 +105,7 @@ struct CliOptions {
     bool help = false;
     bool animation = true;
     bool pulse = false;
+    bool wait_visible = false;
     bool internal_hold = false;
 };
 
@@ -180,6 +183,7 @@ Result<CliOptions> parse_arguments(int argc, wchar_t** argv) {
         if (arg == L"--clear") { options.clear = true; continue; }
         if (arg == L"--no-animation") { options.animation = false; continue; }
         if (arg == L"--pulse") { options.pulse = true; continue; }
+        if (arg == L"--wait-visible") { options.wait_visible = true; continue; }
         if (arg == L"--internal-hold") { options.internal_hold = true; continue; }
 
         if (arg.rfind(L"--", 0) != 0) {
@@ -522,8 +526,19 @@ int wmain(int argc, wchar_t** argv) {
     config.pulse = cli.pulse;
 
     if (*cli.duration_ms == 0) {
+        // --wait-visible: the holder owns the window and is spawned detached, so
+        // returning before it has shown would race the caller's next screenshot.
+        // Fail loudly instead of letting a capture silently miss the highlight.
+        constexpr int kWaitVisibleTimeoutMs = 5000;
         auto spawned = spawn_holder(config);
         if (!spawned) return report_error(spawned.error(), cli.json);
+        if (cli.wait_visible && !wait_for_overlay_visible(kWaitVisibleTimeoutMs)) {
+            return report_error(error(ExitCode::Runtime,
+                                      std::format("overlay did not become visible within {}ms "
+                                                  "(--wait-visible)",
+                                                  kWaitVisibleTimeoutMs)),
+                                cli.json);
+        }
         return 0;
     }
 

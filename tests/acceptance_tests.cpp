@@ -1328,6 +1328,46 @@ void criterion10_dim_spotlight() {
 }
 
 // --------------------------------------------------------------------------
+// --------------------------------------------------------------------------
+// criterion 11 — --wait-visible (harness integration contract)
+//
+// `--duration 0` hands the window to a detached holder and returns immediately,
+// which is precisely when a caller screenshots. If the overlay is not composited
+// before that return, the capture silently misses the highlight — the exact race
+// `--wait-visible` exists to close. So the assertion is a pixel check with NO
+// waiting: any timeout here would mask the bug it is meant to catch.
+// --------------------------------------------------------------------------
+void criterion11_wait_visible() {
+    const std::string name = "11 --wait-visible";
+    RECT oracle{};
+    ::GetWindowRect(g_edit, &oracle);
+
+    // --no-animation so the border is at full intensity on the first frame;
+    // the fade would otherwise make a single sample ambiguous.
+    auto held = start_highlight(
+        std::format(L"--window {} --where {} --duration 0 --wait-visible --style border "
+                    L"--color FF00FF --opacity 1 --no-animation",
+                    quote_arg(kTargetTitle), quote_arg(widen("ControlType=Edit"))));
+
+    // NOTE: start_highlight only SPAWNS the tool; close_highlight waits for it
+    // to exit. With --duration 0 --wait-visible that exit is the guarantee under
+    // test, so waiting for exit here is what makes the assertion meaningful.
+    DWORD code = close_highlight(held);
+
+    // timeout 0 = exactly one immediate sample, taken at the instant the CLI
+    // has exited. Any wait here would mask the race this catches.
+    bool visible_at_exit = wait_for_edge_color(oracle, kMagenta, 30, 0);
+    bool holder_up = count_overlay_windows() > 0;
+
+    run_tool(L"--clear");
+    ::Sleep(300);
+
+    bool ok = code == 0 && visible_at_exit && holder_up;
+    record(name, ok ? Status::Pass : Status::Fail,
+           std::format("exit {}; overlay composited at CLI exit: {}; holder window up: {}",
+                       code, visible_at_exit, holder_up));
+}
+
 // bonus — label chip rendering
 // --------------------------------------------------------------------------
 void bonus_label_chip() {
@@ -1435,18 +1475,55 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Environment guard: if we cannot capture our own white window background,
-    // there is no interactive desktop to test against (headless/service
-    // session) — skip every criterion cleanly instead of failing them all.
+    // Environment guard: the criteria assert on CAPTURED SCREEN PIXELS, so the
+    // target window must actually be visible at its position. Two very
+    // different causes produce a dark capture — say which, because "no
+    // interactive desktop" sent us looking in the wrong place when the real
+    // cause was another window covering the target:
+    //   * occluded  — some other window is on top of ours
+    //   * headless  — there is no interactive desktop to capture at all
     {
-        POINT client_origin{0, 0};
-        ::ClientToScreen(g_target, &client_origin);
-        PatchStats background = patch_stats(client_origin.x + 500, client_origin.y + 300, 20, 20);
-        if (background.luminance < 200) {
+        POINT probe_point{0, 0};
+        ::ClientToScreen(g_target, &probe_point);
+        probe_point.x += 500;
+        probe_point.y += 300;
+        auto capture_is_clean = [&]() {
+            return patch_stats(probe_point.x, probe_point.y, 20, 20).luminance >= 200;
+        };
+
+        bool clean = capture_is_clean();
+        if (!clean) {
+            // Most likely occlusion. Get in front and try once more before
+            // concluding anything about the session.
+            force_foreground(g_target);
+            ::SetWindowPos(g_target, HWND_TOPMOST, 0, 0, 0, 0,
+                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            for (int i = 0; i < 10; ++i) pump_and_wait(30);
+            clean = capture_is_clean();
+            ::SetWindowPos(g_target, HWND_NOTOPMOST, 0, 0, 0, 0,
+                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+
+        if (!clean) {
+            PatchStats background = patch_stats(probe_point.x, probe_point.y, 20, 20);
+            HWND at_point = ::WindowFromPoint(probe_point);
+            std::string who = "none";
+            if (at_point && at_point != g_target && !::IsChild(g_target, at_point)) {
+                wchar_t cls[256] = L"";
+                ::GetClassNameW(at_point, cls, 256);
+                who = std::format("[{}]", narrow(cls));
+            }
+            const bool occluded = at_point && at_point != g_target && !::IsChild(g_target, at_point);
             record("environment", Status::Skip,
-                   std::format("no interactive desktop rendering (captured background luminance "
-                               "{:.0f}); the acceptance criteria need a desktop session",
-                               background.luminance));
+                   occluded
+                       ? std::format("target window is OCCLUDED by {} — the criteria assert on "
+                                     "screen pixels and need an unobstructed target "
+                                     "(captured background luminance {:.0f})",
+                                     who, background.luminance)
+                       : std::format("no interactive desktop rendering (captured background "
+                                     "luminance {:.0f}); the acceptance criteria need a desktop "
+                                     "session",
+                                     background.luminance));
             std::println("");
             std::println("acceptance_tests: 0 passed, 0 failed, {} skipped", g_results.size());
             ::DestroyWindow(g_target);
@@ -1476,6 +1553,7 @@ int main(int argc, char** argv) {
     maybe("8", criterion8_recording);
     maybe("9", criterion9_dpi_monitors);
     maybe("10", criterion10_dim_spotlight);
+    maybe("11", criterion11_wait_visible);
     maybe("B", bonus_label_chip);
 
     // Teardown: no overlay left behind, mouse and focus restored.

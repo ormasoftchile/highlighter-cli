@@ -35,6 +35,16 @@ int run_overlay(const OverlayConfig& config);
 // was sent (not a guarantee that some process acted on it).
 bool clear_all_overlays();
 
+// --wait-visible: blocks until an overlay window belonging to this session is
+// on screen (visible, non-empty rect), or `timeout_ms` elapses.
+//
+// `--duration 0` hands the window to a detached holder process and returns
+// immediately, so without this the caller can screenshot before the holder has
+// shown anything. Returns false on timeout — callers should treat that as a
+// hard failure rather than proceeding with a capture that will not show the
+// highlight.
+bool wait_for_overlay_visible(int timeout_ms);
+
 // Serialized config for a detached holder process command line
 // (see main.cpp --duration 0).
 std::wstring build_holder_arguments(const OverlayConfig& config);

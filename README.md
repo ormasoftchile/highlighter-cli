@@ -17,7 +17,7 @@ click-through overlay for any top-level window.
 
     highlight-cli --window <regex> --where <selector> --duration <ms>
                   [--style <s>] [--label <text>] [--color RRGGBB] [--opacity 0..1]
-                  [--rect x,y,w,h] [--no-animation] [--pulse]
+                  [--rect x,y,w,h] [--no-animation] [--pulse] [--wait-visible]
 
     highlight-cli --window <regex> --where <selector> --probe [--json]
         Resolve only; print the rectangle and exit. No overlay, no waiting.
@@ -52,6 +52,7 @@ click-through overlay for any top-level window.
 | `--clear` | remove any highlight this tool is showing |
 | `--no-animation` | disable the fade in/out and pulse |
 | `--pulse` | gentle pulsing of the border/glow (off by default) |
+| `--wait-visible` | return only once the overlay is composited on screen. Guards `--duration 0` against racing the caller's screenshot. |
 
 The CLI synopsis in the contract lists `border` as the style's default; this
 implementation defaults to `glow`, per the rendering spec ("default should look
@@ -147,7 +148,12 @@ pulsing; `--no-animation` disables both. The label chip is drawn just above the
 box (and falls back to just inside it when there is no room above).
 
 `--duration 0` is special: the CLI returns immediately (exit 0) while a
-detached holder process keeps the overlay up until `--clear`. A process's
+detached holder process keeps the overlay up until `--clear`. Because that
+holder is spawned detached, the CLI can return before the holder has shown
+anything — which is exactly when a caller screenshots. `--wait-visible` closes
+that race: the CLI blocks until an overlay window is actually composited
+(visible, non-empty rect; bounded at 5s) and exits **5** rather than letting a
+capture silently miss the highlight. A process's
 windows die with the process, so a background holder is the only way to honour
 both "return immediately" and "leave cleanup to a later `--clear`". `--clear`
 broadcasts a registered message and posts `WM_CLOSE` to every overlay window in
@@ -238,12 +244,22 @@ pixel data, never "looks right":
 | 8 | recording shows the highlight | ffmpeg `gdigrab` raw recording; frames scanned for the border colour (5/5 frames) with a centroid check against the scaled expected position; a control recording without the highlight must contain none |
 | 9 | 150% DPI + secondary monitors | probe + pixel check per monitor (exercised here on a 3-monitor layout incl. a 150%-scaled one). Skips sub-checks the environment cannot provide and says so. |
 | 10 | `dim`/`spotlight` darken all but the target | before/after captures: outside luminance 255→97, inside unchanged ±0, far desktop darkened; spotlight additionally shows the border |
+| 11 | `--wait-visible` (harness integration contract) | `--duration 0 --wait-visible`, then a pixel sample with **zero** timeout taken at the instant the CLI exits, plus the holder window being up. Any wait here would mask the race it exists to catch. |
 
 Environment notes: criterion 8 needs `ffmpeg` on `PATH` (skips with a message
 otherwise); criterion 9's sub-checks skip when the machine has no scaled
 monitor or no second monitor. The suite that produced the table above ran on
 Windows 11 with three monitors (3440×1440, 5120×1440, 1920×1080 @150%).
 `selector_tests` (67 checks) covers the parser grammar and runs anywhere.
+
+**The criteria assert on captured screen pixels**, so the target window must be
+unobstructed. At startup the suite forces that window to the front and, if the
+capture is still dark, skips with a message naming the actual cause —
+`OCCLUDED` (another window on top) versus no interactive desktop. A luminance
+check alone cannot tell those apart, and labelling a covered window as "no
+desktop" sends you looking in the wrong place. Switching machines, locking the
+session, or leaving another window over the target mid-run produces that skip;
+it is not a test failure.
 
 ## Debugging
 

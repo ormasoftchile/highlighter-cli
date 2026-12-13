@@ -361,6 +361,32 @@ bool clear_all_overlays() {
     return true;
 }
 
+// --wait-visible: block until an overlay is actually on screen.
+//
+// The caller must not return before the overlay is composited, or a
+// non-blocking `--duration 0` races the caller's next screenshot.
+//
+// NOTE on sleep loops: the known pitfall is a sleep loop that starves a
+// thread with a pending UIA/COM round-trip (a proxy call needs the *target*
+// thread to pump). Nothing here is in flight — no UIA, no COM, no callbacks —
+// so a plain poll is safe and is deliberately not a message pump.
+bool wait_for_overlay_visible(int timeout_ms) {
+    const ULONGLONG deadline = ::GetTickCount64() + static_cast<ULONGLONG>(timeout_ms);
+    for (;;) {
+        std::vector<HWND> overlays;
+        ::EnumWindows(enum_overlay_proc, reinterpret_cast<LPARAM>(&overlays));
+        for (HWND hwnd : overlays) {
+            if (!::IsWindowVisible(hwnd)) continue;
+            RECT rect{};
+            if (!::GetWindowRect(hwnd, &rect)) continue;
+            if (rect.right - rect.left <= 0 || rect.bottom - rect.top <= 0) continue;
+            return true;
+        }
+        if (::GetTickCount64() >= deadline) return false;
+        ::Sleep(15);
+    }
+}
+
 std::wstring build_holder_arguments(const OverlayConfig& config) {
     const std::wstring style = widen(style_name(config.style));
     std::wstring args = std::format(
