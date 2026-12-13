@@ -83,8 +83,11 @@ void print_usage(std::FILE* out) {
                  "  --clear            remove any highlight this tool is showing\n"
                  "  --no-animation     disable fade in/out and pulse\n"
                  "  --pulse            gentle pulsing of the border/glow\n"
-                 "  --wait-visible     return only once the overlay is on screen;\n"
-                 "                     guards --duration 0 against racing a screenshot\n"
+                 "  --wait-visible     return only once the overlay is composited;\n"
+                 "                     guards --duration 0 against racing a screenshot and\n"
+                 "                     verifies composition on blocking draws\n"
+                 "  --wait-visible-timeout <ms>\n"
+                 "                     bound for the --wait-visible check (default 5000)\n"
                  "\n"
                  "exit codes: 0 ok | 2 bad arguments | 3 no window matched |\n"
                  "            4 no element matched | 5 rendering/runtime failure");
@@ -106,6 +109,7 @@ struct CliOptions {
     bool animation = true;
     bool pulse = false;
     bool wait_visible = false;
+    int wait_visible_timeout_ms = 5000;
     bool internal_hold = false;
 };
 
@@ -231,6 +235,16 @@ Result<CliOptions> parse_arguments(int argc, wchar_t** argv) {
                                          narrow(value)));
             }
             options.duration_ms = static_cast<int>(duration);
+        } else if (name == L"--wait-visible-timeout") {
+            if (auto r = need_value(&value); !r) return error(r.error().code, r.error().message);
+            long timeout = 0;
+            if (!parse_int(value, &timeout) || timeout < 0 || timeout > 600'000) {
+                return error(ExitCode::BadArgs,
+                             std::format("--wait-visible-timeout expects a number of ms (0..600000), "
+                                         "got '{}'",
+                                         narrow(value)));
+            }
+            options.wait_visible_timeout_ms = static_cast<int>(timeout);
         } else if (name == L"--style") {
             if (auto r = need_value(&value); !r) return error(r.error().code, r.error().message);
             if (!parse_style(value, &options.style)) {
@@ -274,19 +288,19 @@ Result<CliOptions> parse_arguments(int argc, wchar_t** argv) {
     return options;
 }
 
-int report_error(const Error& failure, bool json) {
-    std::println(stderr, "highlight-cli: error: [{}] {}", exit_code_kind(failure.code),
-                 failure.message);
+int report_error(const Error& failure, bool json, const char* kind_override = nullptr) {
+    const char* kind = kind_override ? kind_override : exit_code_kind(failure.code);
+    std::println(stderr, "highlight-cli: error: [{}] {}", kind, failure.message);
     if (json) {
         std::println("{{\"ok\":false,\"error\":{{\"code\":{},\"kind\":\"{}\",\"message\":\"{}\"}}}}",
-                     static_cast<int>(failure.code), exit_code_kind(failure.code),
-                     json_escape_utf8(failure.message));
+                     static_cast<int>(failure.code), kind, json_escape_utf8(failure.message));
     }
     return static_cast<int>(failure.code);
 }
 
-int report_error(const std::unexpected<Error>& failure, bool json) {
-    return report_error(failure.error(), json);
+int report_error(const std::unexpected<Error>& failure, bool json,
+                 const char* kind_override = nullptr) {
+    return report_error(failure.error(), json, kind_override);
 }
 
 // Everything resolution produces, whichever mode consumes it.
@@ -428,8 +442,13 @@ int wmain(int argc, wchar_t** argv) {
 
     auto parsed = parse_arguments(argc, argv);
     if (!parsed) {
+        // Parse failures honour --json too: pre-scan so a harness can parse the
+        // error even when the option that broke was the last one.
+        bool json_hint = false;
+        for (int i = 1; i < argc; ++i)
+            if (std::wcscmp(argv[i], L"--json") == 0) json_hint = true;
         log_line("parse failed: " + parsed.error().message);
-        report_error(parsed.error(), false);
+        report_error(parsed.error(), json_hint);
         std::println(stderr, "try 'highlight-cli --help'");
         return static_cast<int>(ExitCode::BadArgs);
     }
@@ -527,21 +546,35 @@ int wmain(int argc, wchar_t** argv) {
 
     if (*cli.duration_ms == 0) {
         // --wait-visible: the holder owns the window and is spawned detached, so
-        // returning before it has shown would race the caller's next screenshot.
-        // Fail loudly instead of letting a capture silently miss the highlight.
-        constexpr int kWaitVisibleTimeoutMs = 5000;
+        // returning before it has composited would race the caller's next
+        // screenshot. Fail loudly instead of letting a capture silently miss
+        // the highlight. The timeout keeps exit code 5 (pinned public API) but
+        // is distinguishable via kind:"wait-visible-timeout" in --json errors.
         auto spawned = spawn_holder(config);
         if (!spawned) return report_error(spawned.error(), cli.json);
-        if (cli.wait_visible && !wait_for_overlay_visible(kWaitVisibleTimeoutMs)) {
-            return report_error(error(ExitCode::Runtime,
-                                      std::format("overlay did not become visible within {}ms "
-                                                  "(--wait-visible)",
-                                                  kWaitVisibleTimeoutMs)),
-                                cli.json);
+        if (cli.wait_visible &&
+            !wait_for_overlay_visible(cli.wait_visible_timeout_ms)) {
+            return report_error(
+                error(ExitCode::Runtime,
+                      std::format("overlay did not become composited within {}ms (--wait-visible)",
+                                  cli.wait_visible_timeout_ms)),
+                cli.json, "wait-visible-timeout");
         }
         return 0;
     }
 
+    // Blocking draw: the highlight runs its full duration in this process.
+    // --wait-visible additionally verifies the overlay was actually composited
+    // during the run — "return only once the overlay is composited" also means
+    // never claiming success for a frame that never landed.
     config.duration_ms = *cli.duration_ms;
-    return run_overlay(config);
+    bool composited = false;
+    int code = run_overlay(config, &composited);
+    if (code == 0 && cli.wait_visible && !composited) {
+        return report_error(
+            error(ExitCode::Runtime,
+                  "overlay was never composited during the run (--wait-visible)"),
+            cli.json, "not-composited");
+    }
+    return code;
 }

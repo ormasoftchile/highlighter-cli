@@ -29,12 +29,22 @@ struct OverlayState {
     UINT dpi = 96;
     ULONGLONG start_ms = 0;
     bool rendered_once = false;
+    bool composited = false; // first frame delivered to the DWM
     float drawn_fade = -1.0f;
     float drawn_pulse = -1.0f;
     ExitCode result = ExitCode::Ok;
 };
 
 OverlayState* g_state = nullptr;
+
+// Cross-process "first frame delivered" marker: the overlay sets this window
+// property after its first successful UpdateLayeredWindow on a shown window;
+// --wait-visible reads it from whichever process is waiting. A global atom
+// makes the property name identical across processes.
+ATOM composited_atom() {
+    static const ATOM atom = ::GlobalAddAtomW(L"hlcli.composited");
+    return atom;
+}
 
 // Temporary lifecycle tracing (HLC_LOG=<path>), mirroring main.cpp.
 std::FILE* g_log = nullptr;
@@ -179,6 +189,12 @@ void on_tick(OverlayState& state) {
         state.rendered_once = true;
         state.drawn_fade = fade;
         state.drawn_pulse = pulse;
+        if (!state.composited && state.hwnd && ::IsWindowVisible(state.hwnd)) {
+            // First frame handed to the DWM on a shown window — this is what
+            // --wait-visible verifies (see overlay.h for the exact guarantee).
+            state.composited = true;
+            ::SetPropW(state.hwnd, MAKEINTATOM(composited_atom()), reinterpret_cast<HANDLE>(1));
+        }
     }
 }
 
@@ -231,7 +247,8 @@ Result<void> register_overlay_class() {
 
 } // namespace
 
-int run_overlay(const OverlayConfig& config) {
+int run_overlay(const OverlayConfig& config, bool* composited_out) {
+    if (composited_out) *composited_out = false;
     log_line(std::format("run_overlay: target {} style {} animate {}", format_rect(config.target),
                          static_cast<int>(config.style), config.animate));
     OverlayState state;
@@ -348,6 +365,7 @@ int run_overlay(const OverlayConfig& config) {
 
     cleanup_orphan_overlay();
     g_state = nullptr;
+    if (composited_out) *composited_out = state.composited;
     return static_cast<int>(state.result);
 }
 
@@ -371,6 +389,7 @@ bool clear_all_overlays() {
 // thread to pump). Nothing here is in flight — no UIA, no COM, no callbacks —
 // so a plain poll is safe and is deliberately not a message pump.
 bool wait_for_overlay_visible(int timeout_ms) {
+    const ATOM atom = composited_atom();
     const ULONGLONG deadline = ::GetTickCount64() + static_cast<ULONGLONG>(timeout_ms);
     for (;;) {
         std::vector<HWND> overlays;
@@ -380,6 +399,9 @@ bool wait_for_overlay_visible(int timeout_ms) {
             RECT rect{};
             if (!::GetWindowRect(hwnd, &rect)) continue;
             if (rect.right - rect.left <= 0 || rect.bottom - rect.top <= 0) continue;
+            // Composited = the overlay has delivered its first frame (see
+            // overlay.h). A bare visible window can still be a blank one.
+            if (::GetPropW(hwnd, MAKEINTATOM(atom)) == nullptr) continue;
             return true;
         }
         if (::GetTickCount64() >= deadline) return false;
