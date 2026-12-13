@@ -41,7 +41,10 @@ jobs:
           }
 
       - name: Configure (C++26 via /std:c++latest on the pinned toolset)
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -T "${{ steps.toolset.outputs.version }}"
+        # Note the toolset syntax: MSVC's exact version is pinned as
+        # "v143,version=<VCToolsVersion>" — a bare version string is taken as a
+        # toolset NAME and fails with MSB8020.
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -T "v143,version=${{ steps.toolset.outputs.version }}"
 
       - name: Build
         run: cmake --build build --config Release --parallel

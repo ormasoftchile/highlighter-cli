@@ -246,6 +246,11 @@ Build:
     cmake -S . -B build -G "Visual Studio 17 2022" -A x64
     cmake --build build --config Release
 
+To pin the exact toolset (as CI does): add `-T "v143,version=14.44.35207"` with
+the installed `VC\Tools\MSVC` directory name. A bare version string is taken by
+MSBuild as a toolset *name* and fails with MSB8020 — the `v143,version=` form is
+required.
+
 Binaries land in `build/Release/`: `highlight-cli.exe`, `selector_tests.exe`,
 `acceptance_tests.exe`.
 
