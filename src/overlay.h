@@ -1,0 +1,42 @@
+// overlay.h — the topmost, click-through, non-activating overlay window and
+// its message loop, plus the --clear cross-process teardown.
+#pragma once
+
+#include "common.h"
+#include "render.h"
+
+#include <optional>
+
+namespace hl {
+
+struct OverlayConfig {
+    RECT target{}; // target rect in physical screen pixels
+    Style style = Style::Glow;
+    std::uint32_t color = kDefaultColor; // RRGGBB theme colour
+    float opacity = 1.0f;                // 0..1
+    std::wstring label;                  // optional chip
+    bool animate = true;                 // ~150ms fade in/out
+    bool pulse = false;                  // gentle pulse
+    // nullopt = no automatic expiry (holder mode: lives until --clear).
+    std::optional<int> duration_ms;
+};
+
+// Shows the overlay and runs the message loop on the calling thread until the
+// highlight ends (or --clear / WM_CLOSE arrives). Returns the process exit
+// code: 0 on clean teardown, 5 on rendering failure.
+//
+// Window contract: WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+// WS_EX_NOACTIVATE | WS_EX_TOPMOST, positioned with SWP_NOACTIVATE. Never
+// takes focus, never shows in the taskbar or Alt-Tab, never swallows clicks.
+int run_overlay(const OverlayConfig& config);
+
+// Broadcasts a registered message + posts WM_CLOSE to every overlay window in
+// the session (any process). Used by --clear. Returns true when the request
+// was sent (not a guarantee that some process acted on it).
+bool clear_all_overlays();
+
+// Serialized config for a detached holder process command line
+// (see main.cpp --duration 0).
+std::wstring build_holder_arguments(const OverlayConfig& config);
+
+} // namespace hl

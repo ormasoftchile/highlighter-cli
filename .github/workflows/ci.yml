@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows:
+    # Runner image pin; the *compiler* pin is enforced below (14.44 = MSVC 19.44,
+    # VS 2022 17.14). See README "Toolchain".
+    runs-on: windows-2022
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve pinned MSVC toolset (14.44 / MSVC 19.44)
+        id: toolset
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vcDir = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vcDir) { Write-Error "No Visual Studio with VC tools found on runner"; exit 1 }
+          $tools = Get-ChildItem "$vcDir\VC\Tools\MSVC" -Directory |
+            Where-Object Name -like "14.44.*" | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $tools) {
+            Write-Error "Pinned MSVC toolset 14.44 (VS 2022 17.14 / MSVC 19.44) is not installed on this runner. Update the pin in README.md, CMakeLists.txt and this workflow deliberately - do not let the compiler silently drift."
+            exit 1
+          }
+          Write-Host "Using VCToolsVersion $($tools.Name)"
+          "version=$($tools.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $banner = cmd /c "`"$vcDir\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && cl 2>&1" | Select-Object -First 1
+          Write-Host "Compiler: $banner"
+          if ($banner -notmatch "19\.44") {
+            Write-Error "Compiler banner does not report MSVC 19.44: $banner"
+            exit 1
+          }
+
+      - name: Configure (C++26 via /std:c++latest on the pinned toolset)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -T "${{ steps.toolset.outputs.version }}"
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Unit tests (selector grammar)
+        run: ctest --test-dir build -C Release --output-on-failure -R selector_tests
+
+      # The automated subset of the acceptance criteria. Each criterion skips
+      # itself (never fails) when the runner cannot exercise it: no ffmpeg for
+      # the recording criterion, no scaled/secondary monitor for the DPI ones,
+      # no delivered input for click-through. See README "Tests".
+      - name: Acceptance tests (criteria 1-10)
+        run: ctest --test-dir build -C Release --output-on-failure -R acceptance_tests

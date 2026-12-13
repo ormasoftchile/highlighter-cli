@@ -1,0 +1,8 @@
+build*/
+out/
+.vs/
+CMakeUserPresets.json
+*.user
+*.raw
+*.mp4
+Testing/
