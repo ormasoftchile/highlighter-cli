@@ -52,11 +52,12 @@ click-through overlay for any top-level window.
 | `--clear` | remove any highlight this tool is showing |
 | `--no-animation` | disable the fade in/out and pulse |
 | `--pulse` | gentle pulsing of the border/glow (off by default) |
-| `--wait-visible` | return only once the overlay is composited on screen. Guards `--duration 0` against racing the caller's screenshot. |
+| `--wait-visible` | return only once the overlay is **composited** (see below). Guards `--duration 0` against racing the caller's screenshot and verifies composition on blocking draws. |
+| `--wait-visible-timeout <ms>` | bound for the `--wait-visible` check (default `5000`) |
 
-The CLI synopsis in the contract lists `border` as the style's default; this
-implementation defaults to `glow`, per the rendering spec ("default should look
-like this"). `--style border` is one flag away.
+The default style is **`glow`**. (An early draft of the spec listed `border`
+first in the synopsis; the rendering spec says the default "should look like"
+glow, and this is the single source of truth for the default.)
 
 ### Exit codes
 
@@ -65,8 +66,12 @@ element matched · `5` rendering/runtime failure.
 
 On failure a human-readable diagnostic goes to stderr and, with `--json`, a
 machine-readable `{"ok":false,"error":{"code":3,"kind":"no-window","message":…}}`
-goes to stdout. `kind` is `bad-arguments`, `no-window`, `no-element` or
-`runtime-failure`.
+goes to stdout. `kind` is `bad-arguments`, `no-window`, `no-element`,
+`runtime-failure`, `wait-visible-timeout` or `not-composited` — parse-time
+errors honour `--json` too (the flag is pre-scanned), so a harness can always
+read the error as JSON. The last two kinds share exit code 5 with rendering
+failures (exit codes are pinned public API); the kind is what distinguishes
+them.
 
 ## Locator language
 
@@ -151,9 +156,8 @@ box (and falls back to just inside it when there is no room above).
 detached holder process keeps the overlay up until `--clear`. Because that
 holder is spawned detached, the CLI can return before the holder has shown
 anything — which is exactly when a caller screenshots. `--wait-visible` closes
-that race: the CLI blocks until an overlay window is actually composited
-(visible, non-empty rect; bounded at 5s) and exits **5** rather than letting a
-capture silently miss the highlight. A process's
+that race: the CLI blocks until the overlay is **composited** and exits **5**
+rather than letting a capture silently miss the highlight. A process's
 windows die with the process, so a background holder is the only way to honour
 both "return immediately" and "leave cleanup to a later `--clear`". `--clear`
 broadcasts a registered message and posts `WM_CLOSE` to every overlay window in
@@ -161,6 +165,31 @@ the session, so it reaps holders started by other invocations. The overlay is
 crash-safe regardless: Windows destroys a process's windows when it dies, and
 the tool additionally registers `SetConsoleCtrlHandler` + `atexit` cleanup and
 handles `WM_DESTROY`.
+
+### `--wait-visible` semantics (pinned)
+
+The flag means **"do not report success before the overlay is composited"**,
+in both draw modes:
+
+* `--duration 0` (non-blocking): the CLI waits (bounded by
+  `--wait-visible-timeout`, default 5000ms) for the holder's overlay to be
+  composited before returning. On timeout it exits **5**.
+* `--duration N > 0` (blocking draw): the call still blocks for the full
+  duration — callers that time their scripts depend on that — but if the
+  overlay was never composited during the run the exit is **5** instead of 0.
+
+"Composited" is a deliberately cheap, precise guarantee: the overlay window is
+visible with a non-empty rect **and** carries the `hlcli.composited` property,
+which is set only after the first `UpdateLayeredWindow` succeeded on a shown
+window (i.e. the first frame was handed to the DWM). It is not a proof of the
+compositor's output — asserting that would require screen capture, which is
+occlusion-dependent and exactly the class of flakiness this check exists to
+avoid.
+
+Timeouts and the not-composited case keep **exit code 5** (pinned public API —
+an external consumer was verified against it) and are distinguishable
+programmatically via `--json` error kinds `wait-visible-timeout` and
+`not-composited`. `--wait-visible` is never forwarded to the detached holder.
 
 ## DPI awareness
 
@@ -251,15 +280,41 @@ otherwise); criterion 9's sub-checks skip when the machine has no scaled
 monitor or no second monitor. The suite that produced the table above ran on
 Windows 11 with three monitors (3440×1440, 5120×1440, 1920×1080 @150%).
 `selector_tests` (67 checks) covers the parser grammar and runs anywhere.
+`contract_tests` pins the **CLI surface** — every accepted argv form of the
+consumer's builder exits 0, and bad input keeps its documented exit code
+(2/3/4/5) with the right `--json` error kind. That surface is public API: an
+external harness builds these forms and asserts them byte-identically on its
+side, so a flag rename or exit-code change is a breaking change, not a refactor.
 
-**The criteria assert on captured screen pixels**, so the target window must be
-unobstructed. At startup the suite forces that window to the front and, if the
-capture is still dark, skips with a message naming the actual cause —
-`OCCLUDED` (another window on top) versus no interactive desktop. A luminance
-check alone cannot tell those apart, and labelling a covered window as "no
-desktop" sends you looking in the wrong place. Switching machines, locking the
-session, or leaving another window over the target mid-run produces that skip;
-it is not a test failure.
+**The criteria assert on captured screen pixels** — deliberately, because the
+property under test is "a screenshot or recording shows the highlight", which
+is exactly what the external consumer verifies, and what `criteria 3/8` say
+verbatim. Capturing the overlay window instead (`PrintWindow`) would be
+occlusion-proof but would stop testing screen composition at all — an overlay
+that renders but sits behind every other window would pass, which is precisely
+the failure that matters. So screen pixels stay the primary assertion, with two
+protections:
+
+* an occluded sample region **skips** the criterion with the blocker named
+  (`SKIP: sample region occluded by [CabinetWClass] "…"`), never fails it — a
+  window parked over the target can no longer masquerade as breakage (it once
+  reported "no interactive desktop", which sent debugging in the wrong
+  direction entirely). PASS stays strict: the screen really had to show the
+  colour;
+* on a failed border assertion the suite also captures the overlay's own
+  content (`PrintWindow`, `PW_RENDERFULLCONTENT`) and reports whether the
+  border is *in the frame* — separating "rendering is broken" from "something
+  is on top of it" in the same message.
+
+Oracles that do not need the screen use occlusion-proof methods instead:
+probe accuracy compares against `GetWindowRect`, and the real-app (Notepad)
+check maps the reported centre into the matched window's own space
+(`ChildWindowFromPointEx`) — hit-testing with `WindowFromPoint` is not usable
+there, because anything parked over Notepad invalidates it without saying
+anything about the rect (an Explorer window did exactly that in practice).
+
+Switching machines, locking the session, or leaving another window over the
+target mid-run produces those skips; they are not test failures.
 
 ## Debugging
 
@@ -277,7 +332,8 @@ the target process (inspection is read-only), a GUI, accessibility-tree editing.
 
 `.github/workflows/ci.yml` builds on a pinned Windows runner with the pinned
 14.44 MSVC toolset (it fails loudly if the toolset disappears instead of
-silently drifting) and runs `ctest`: the selector unit tests always, the
-acceptance suite as the automated subset — each criterion skips itself with a
-message when the runner cannot exercise it (no ffmpeg, no desktop, single
-monitor).
+silently drifting) and runs `ctest`: the selector unit tests, the CLI contract
+tests (argv surface), and the acceptance suite as the automated subset — each
+criterion skips itself with a message when the runner cannot exercise it (no
+ffmpeg, no desktop, single monitor, occluded target). A weekly scheduled run
+makes toolset drift visible before it blocks a real change.

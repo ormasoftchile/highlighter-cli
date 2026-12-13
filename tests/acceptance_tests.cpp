@@ -445,20 +445,31 @@ struct MonitorInfo {
     bool primary = false;
 };
 
+// DPI of a monitor, measured with a window anchored to it. GetDpiForMonitor's
+// result depends on the CALLING THREAD's DPI awareness and was observed to
+// flip between runs; GetDpiForWindow on a window positioned at the monitor
+// does not (the tool itself also anchors on windows for this reason).
+UINT dpi_of_monitor(HMONITOR monitor) {
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!::GetMonitorInfoW(monitor, &info)) return 96;
+    const POINT center{(info.rcMonitor.left + info.rcMonitor.right) / 2,
+                       (info.rcMonitor.top + info.rcMonitor.bottom) / 2};
+    HWND probe = ::CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP,
+                                   center.x - 4, center.y - 4, 8, 8, nullptr, nullptr,
+                                   ::GetModuleHandleW(nullptr), nullptr);
+    UINT dpi = probe ? ::GetDpiForWindow(probe) : 0;
+    if (probe) ::DestroyWindow(probe);
+    return dpi ? dpi : 96;
+}
+
 BOOL CALLBACK enum_monitors_proc(HMONITOR monitor, HDC, LPRECT rect, LPARAM lparam) {
     auto* out = reinterpret_cast<std::vector<MonitorInfo>*>(lparam);
     MonitorInfo info;
     info.handle = monitor;
     info.rect = *rect;
     info.primary = (rect->left == 0 && rect->top == 0);
-    using GetDpiForMonitorFn = HRESULT(STDAPICALLTYPE*)(HMONITOR, int, UINT*, UINT*);
-    UINT x = 96, y = 96;
-    if (HMODULE shcore = ::GetModuleHandleW(L"shcore.dll")) {
-        if (auto fn = reinterpret_cast<GetDpiForMonitorFn>(
-                ::GetProcAddress(shcore, "GetDpiForMonitor"))) {
-            if (SUCCEEDED(fn(monitor, 0, &x, &y))) info.dpi = x;
-        }
-    }
+    info.dpi = dpi_of_monitor(monitor);
     out->push_back(info);
     return TRUE;
 }
@@ -603,6 +614,135 @@ long max_edge_delta(const RECT& a, const RECT& b) {
 }
 
 // --------------------------------------------------------------------------
+// occlusion-aware verdicts (P2.1)
+//
+// The criteria assert on captured SCREEN pixels — deliberately, because the
+// property under test is "a screenshot/ recording shows the highlight", which
+// is exactly what the external consumer verifies. That makes them sensitive to
+// other windows covering the target. A covered target is an environment
+// problem, not a product failure, so it must never be reported as one:
+//   * pixel criteria SKIP with the blocker named when their sample region is
+//     occluded (PASS stays strict: the screen really had to show the colour);
+//   * capture_window()/PrintWindow diagnostics separate "the overlay never
+//     rendered" from "something is on top of it" when a sample fails.
+// --------------------------------------------------------------------------
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
+
+// Content of a single window, independent of what is stacked on top of it.
+Image capture_window(HWND hwnd) {
+    Image image;
+    RECT rect{};
+    if (!hwnd || !::GetWindowRect(hwnd, &rect)) return image;
+    const int width = rect.right - rect.left;
+    const int height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0) return image;
+    image.width = width;
+    image.height = height;
+    image.pixels.assign(static_cast<size_t>(width) * height, 0);
+
+    HDC screen = ::GetDC(nullptr);
+    HDC memory = ::CreateCompatibleDC(screen);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = ::CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (dib && bits) {
+        HGDIOBJ previous = ::SelectObject(memory, dib);
+        // Black backing: layered content lands on top of it, so a fully opaque
+        // border keeps its exact colour in the copy.
+        ::PatBlt(memory, 0, 0, width, height, BLACKNESS);
+        if (!::PrintWindow(hwnd, memory, PW_RENDERFULLCONTENT)) {
+            ::PrintWindow(hwnd, memory, 0); // pre-8.1 fallback
+        }
+        std::memcpy(image.pixels.data(), bits,
+                    static_cast<size_t>(width) * height * sizeof(DWORD));
+        ::SelectObject(memory, previous);
+        ::DeleteObject(dib);
+    }
+    ::DeleteDC(memory);
+    ::ReleaseDC(nullptr, screen);
+    return image;
+}
+
+struct OcclusionInfo {
+    bool occluded = false;
+    std::string blocker;
+};
+
+OcclusionInfo diagnose_occlusion(const RECT& region) {
+    const POINT points[] = {
+        {region.left + 2, region.top + 2},
+        {region.right - 3, region.top + 2},
+        {region.left + 2, region.bottom - 3},
+        {region.right - 3, region.bottom - 3},
+        {(region.left + region.right) / 2, (region.top + region.bottom) / 2},
+    };
+    for (const POINT& point : points) {
+        HWND hit = ::WindowFromPoint(point);
+        if (!hit) continue;
+        if (hit == g_target || ::IsChild(g_target, hit)) continue;
+        wchar_t cls[256] = L"";
+        ::GetClassNameW(hit, cls, 256);
+        if (std::wcscmp(cls, kOverlayWindowClassName) == 0) continue; // our own overlay
+        wchar_t title[256] = L"";
+        ::GetWindowTextW(hit, title, 256);
+        OcclusionInfo info;
+        info.occluded = true;
+        info.blocker = std::format("[{}] \"{}\"", narrow(cls), narrow(title));
+        return info;
+    }
+    return {};
+}
+
+// Verdict for a failed pixel assertion: Skip when the region is occluded
+// (naming the blocker), Fail when the screen was clear and the colour simply
+// was not there.
+Status pixel_verdict(const RECT& region, std::string& message) {
+    OcclusionInfo occlusion = diagnose_occlusion(region);
+    if (occlusion.occluded) {
+        message += std::format("; SKIP: sample region occluded by {} — not a product failure",
+                               occlusion.blocker);
+        return Status::Skip;
+    }
+    return Status::Fail;
+}
+
+// Diagnostic for a failed border assertion: is the border in the OVERLAY's own
+// content? "yes" means rendering is fine and the screen was obstructed;
+// "no" means the frame itself is wrong.
+std::string overlay_content_diagnostic(Rgb color, int tolerance) {
+    std::vector<HWND> overlays;
+    struct Finder {
+        static BOOL CALLBACK proc(HWND hwnd, LPARAM lparam) {
+            auto* out = reinterpret_cast<std::vector<HWND>*>(lparam);
+            wchar_t cls[256] = L"";
+            ::GetClassNameW(hwnd, cls, 256);
+            if (std::wcscmp(cls, kOverlayWindowClassName) == 0) out->push_back(hwnd);
+            return TRUE;
+        }
+    };
+    ::EnumWindows(Finder::proc, reinterpret_cast<LPARAM>(&overlays));
+    if (overlays.empty()) return "no overlay window exists to inspect";
+    int total = 0;
+    for (HWND hwnd : overlays) {
+        Image content = capture_window(hwnd);
+        int hits = 0;
+        for (DWORD pixel : content.pixels)
+            if (near_color(pixel, color, tolerance)) ++hits;
+        total += hits;
+    }
+    return std::format("overlay window content contains {} border-coloured pixels (PrintWindow)",
+                       total);
+}
+
+// --------------------------------------------------------------------------
 // criterion 1 — probe accuracy
 // --------------------------------------------------------------------------
 void criterion1_probe_accuracy() {
@@ -658,22 +798,28 @@ void criterion1_probe_accuracy() {
                 ::GetWindowRect(matched, &window_rect);
                 POINT center{(notepad_probe.rect.left + notepad_probe.rect.right) / 2,
                              (notepad_probe.rect.top + notepad_probe.rect.bottom) / 2};
-                HWND hit = ::WindowFromPoint(center);
-                HWND root = hit ? ::GetAncestor(hit, GA_ROOT) : nullptr;
-                DWORD matched_pid = 0, root_pid = 0;
-                ::GetWindowThreadProcessId(matched, &matched_pid);
-                if (root) ::GetWindowThreadProcessId(root, &root_pid);
+                // Positional oracle, occlusion-proof: map the reported centre
+                // into the matched window's own space and ask the window what
+                // child lives there. A rect that was wrong would land outside
+                // the client area (ChildWindowFromPointEx returns NULL).
+                // WindowFromPoint is NOT usable here — anything parked over
+                // Notepad (an Explorer window, once, in practice) invalidates
+                // it without saying anything about the rect.
+                POINT local = center;
+                ::MapWindowPoints(nullptr, matched, &local, 1);
+                HWND child = ::ChildWindowFromPointEx(
+                    matched, local, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+                bool contains_child = child == matched || ::IsChild(matched, child);
                 bool contained = notepad_probe.rect.left >= window_rect.left - 2 &&
                                  notepad_probe.rect.top >= window_rect.top - 2 &&
                                  notepad_probe.rect.right <= window_rect.right + 2 &&
                                  notepad_probe.rect.bottom <= window_rect.bottom + 2;
-                bool hit_ok = root == matched || (root && root_pid == matched_pid);
-                notepad_ok = contained && hit_ok;
+                notepad_ok = contained && contains_child;
                 message += std::format(
-                    "; notepad Document rect {} inside matched window {}: {}; centre hit-test "
-                    "root {} (pid {}) vs matched {} (pid {}): {}",
+                    "; notepad Document rect {} inside matched window {}: {}; centre maps to "
+                    "window content: {}",
                     format_rect(notepad_probe.rect), hex_hwnd(matched), contained,
-                    hex_hwnd(root), root_pid, hex_hwnd(matched), matched_pid, hit_ok);
+                    contains_child);
             } else {
                 notepad_ok = false;
                 message += std::format("; notepad probe failed (exit {})",
@@ -792,16 +938,17 @@ void criteria34_border_pixels() {
         EdgeWatch window_watcher(window_rect);
         diagnostic = std::format(
             "; border hits at window edges: {}/4; {}; overlay windows seen: {}; tool exit {}; "
-            "tool stderr: '{}'",
+            "tool stderr: '{}'; {}",
             window_watcher.hits(window_rect, kMagenta, 30), scan_screen_for_color(kMagenta, 30),
-            overlays_while_up, exit_code, tool_err);
+            overlays_while_up, exit_code, tool_err, overlay_content_diagnostic(kMagenta, 60));
     }
-    record("3 highlight pixels",
-           visible ? Status::Pass : Status::Fail,
-           visible ? std::format("border colour found at all edge midpoints of {} after {}ms",
-                                 format_rect(oracle), visible_after_ms)
-                   : std::format("border colour not found at {} while highlight was up{}",
-                                 format_rect(oracle), diagnostic));
+    std::string message3 =
+        visible ? std::format("border colour found at all edge midpoints of {} after {}ms",
+                              format_rect(oracle), visible_after_ms)
+                : std::format("border colour not found at {} while highlight was up{}",
+                              format_rect(oracle), diagnostic);
+    Status verdict3 = visible ? Status::Pass : pixel_verdict(oracle, message3);
+    record("3 highlight pixels", verdict3, message3);
 
     ::Sleep(300);
     bool gone = wait_for_no_edge_color(oracle, kMagenta, 30, 800);
@@ -817,9 +964,10 @@ void criteria34_border_pixels() {
                     quote_arg(kTargetTitle), quote_arg(widen("ControlType=Edit"))));
     bool glow_ok = glow.running && wait_for_edge_color(oracle, {0, 200, 255}, 30, 2500);
     close_highlight(glow);
-    record("3b glow core pixels", glow_ok ? Status::Pass : Status::Fail,
-           glow_ok ? "glow core border colour found at edge midpoints"
-                   : "glow core border colour not found");
+    std::string message3b = glow_ok ? "glow core border colour found at edge midpoints"
+                                    : "glow core border colour not found";
+    Status verdict3b = glow_ok ? Status::Pass : pixel_verdict(oracle, message3b);
+    record("3b glow core pixels", verdict3b, message3b);
 }
 
 // --------------------------------------------------------------------------
@@ -890,11 +1038,15 @@ void criterion5_click_through() {
 
     bool ok = up && rect_up && edit_clicks_seen > 0 && target_clicks_seen > 0 && code_a == 0 &&
               code_b == 0;
-    record(name, ok ? Status::Pass : Status::Fail,
-           std::format("overlay up: {}/{} (overlay windows seen: {}); click reached Edit child: "
-                       "{}; click reached target window: {}; exits {}/{}; A err '{}'; B err '{}'",
-                       up, rect_up, overlays_seen, edit_clicks_seen, target_clicks_seen, code_a,
-                       code_b, a_err, b_err));
+    std::string message5 =
+        std::format("overlay up: {}/{} (overlay windows seen: {}); click reached Edit child: "
+                    "{}; click reached target window: {}; exits {}/{}; A err '{}'; B err '{}'",
+                    up, rect_up, overlays_seen, edit_clicks_seen, target_clicks_seen, code_a,
+                    code_b, a_err, b_err);
+    // A covered target hides the border AND swallows the click, so occlusion
+    // poisons both halves of this criterion the same way.
+    Status verdict5 = ok ? Status::Pass : pixel_verdict(edit_rect, message5);
+    record(name, verdict5, message5);
 }
 
 // --------------------------------------------------------------------------
@@ -953,10 +1105,18 @@ void criterion7_clear() {
     }
 
     bool ok = up && clear.exit_code == 0 && gone && gone_after < 8000 && process_exited;
-    record(name, ok ? Status::Pass : Status::Fail,
-           std::format("overlay up: {}; --clear exit {}; overlay gone after {}ms (of an 8000ms "
-                       "duration); highlight process exited: {}",
-                       up, clear.exit_code, gone_after, process_exited));
+    std::string message7 =
+        std::format("overlay up: {}; --clear exit {}; overlay gone after {}ms (of an 8000ms "
+                    "duration); highlight process exited: {}",
+                    up, clear.exit_code, gone_after, process_exited);
+    Status verdict7 = Status::Fail;
+    if (ok) {
+        verdict7 = Status::Pass;
+    } else if (!up) {
+        // Visibility-only failures can be occlusion; everything else is real.
+        verdict7 = pixel_verdict(edit_rect, message7);
+    }
+    record(name, verdict7, message7);
 }
 
 // --------------------------------------------------------------------------
@@ -1114,9 +1274,10 @@ void criterion8_recording() {
     close_highlight(highlight);
 
     if (!up || !recording.ok) {
-        record(name, Status::Fail,
-               std::format("overlay up: {}; recording: {}", up,
-                           recording.ok ? "ok" : recording.error));
+        std::string message8a = std::format("overlay up: {}; recording: {}", up,
+                                            recording.ok ? "ok" : recording.error);
+        Status verdict = !up ? pixel_verdict(edit_rect, message8a) : Status::Fail;
+        record(name, verdict, message8a);
         return;
     }
 
@@ -1146,25 +1307,29 @@ void criterion8_recording() {
     bool ok = frames_with_highlight * 4 >= total_frames && baseline_frames <= 2 &&
               std::abs(centroid_x - expected_x) < recording.frame_width * 0.12 &&
               std::abs(centroid_y - expected_y) < recording.frame_height * 0.12;
-    record(name, ok ? Status::Pass : Status::Fail,
-           std::format("{}x{} recording: {}/{} frames contain the border colour (baseline: {} "
-                       "frames), centroid ({:.0f},{:.0f}) vs expected scaled ({:.0f},{:.0f})",
-                       recording.frame_width, recording.frame_height, frames_with_highlight,
-                       total_frames, baseline_frames, centroid_x, centroid_y, expected_x,
-                       expected_y));
+    std::string message8 =
+        std::format("{}x{} recording: {}/{} frames contain the border colour (baseline: {} "
+                    "frames), centroid ({:.0f},{:.0f}) vs expected scaled ({:.0f},{:.0f})",
+                    recording.frame_width, recording.frame_height, frames_with_highlight,
+                    total_frames, baseline_frames, centroid_x, centroid_y, expected_x,
+                    expected_y);
+    // A window over the target hides the highlight from the recorder exactly as
+    // it hides it from us.
+    Status verdict8 = ok ? Status::Pass : pixel_verdict(edit_rect, message8);
+    record(name, verdict8, message8);
 }
 
 // --------------------------------------------------------------------------
 // criterion 9 — 150% DPI and multi-monitor at different scale factors
 // --------------------------------------------------------------------------
-bool probe_and_check_pixels(const std::string& label) {
+Status probe_and_check_pixels(const std::string& label) {
     RECT oracle{};
     ::GetWindowRect(g_edit, &oracle);
     auto outcome = probe(kTargetTitle, "ControlType=Edit");
     if (outcome.result.exit_code != 0 || !outcome.rect_ok) {
         record(label, Status::Fail,
                std::format("probe failed (exit {})", outcome.result.exit_code));
-        return false;
+        return Status::Fail;
     }
     long delta = max_edge_delta(outcome.rect, oracle);
     auto highlight = start_highlight(
@@ -1174,10 +1339,19 @@ bool probe_and_check_pixels(const std::string& label) {
     bool visible = highlight.running && wait_for_edge_color(outcome.rect, kMagenta, 30, 2500);
     close_highlight(highlight);
     bool ok = delta <= 2 && visible;
-    record(label, ok ? Status::Pass : Status::Fail,
-           std::format("probe-vs-GetWindowRect delta {}px; border pixels at reported rect: {}",
-                       delta, visible));
-    return ok;
+    std::string message =
+        std::format("probe-vs-GetWindowRect delta {}px; border pixels at reported rect: {}", delta,
+                    visible);
+    Status verdict;
+    if (ok) {
+        verdict = Status::Pass;
+    } else if (delta <= 2 && !visible) {
+        verdict = pixel_verdict(outcome.rect, message); // probe fine, pixels missing
+    } else {
+        verdict = Status::Fail; // probe accuracy is not occlusion-sensitive
+    }
+    record(label, verdict, message);
+    return verdict;
 }
 
 void criterion9_dpi_monitors() {
@@ -1194,7 +1368,12 @@ void criterion9_dpi_monitors() {
     ::GetWindowRect(g_target, &original);
     std::string sub_results;
     bool any_fail = false;
-    bool any_ran = false;
+    bool any_pass = false;
+    auto aggregate = [&](Status sub) {
+        if (sub == Status::Fail) any_fail = true;
+        if (sub == Status::Pass) any_pass = true;
+        return sub == Status::Pass ? "ok" : sub == Status::Skip ? "SKIP" : "FAIL";
+    };
 
     // 9a: a monitor scaled away from 100% (this machine: 150%).
     const MonitorInfo* scaled = nullptr;
@@ -1202,14 +1381,12 @@ void criterion9_dpi_monitors() {
         if (monitor.dpi != 96 && (!scaled || monitor.dpi > scaled->dpi)) scaled = &monitor;
     }
     if (scaled) {
-        any_ran = true;
         ::SetWindowPos(g_target, HWND_TOP, scaled->rect.left + 200, scaled->rect.top + 150, 0, 0,
                        SWP_NOSIZE | SWP_NOACTIVATE);
         pump_and_wait(300);
-        bool ran_ok = probe_and_check_pixels(
+        Status sub = probe_and_check_pixels(
             std::format("9a {}% scale", scaled->dpi * 100 / 96));
-        any_fail = any_fail || !ran_ok;
-        sub_results += std::format("9a@{}%:{} ", scaled->dpi * 100 / 96, ran_ok ? "ok" : "FAIL");
+        sub_results += std::format("9a@{}%:{} ", scaled->dpi * 100 / 96, aggregate(sub));
     } else {
         record("9a scaled monitor", Status::Skip, "no monitor with scale != 100%");
     }
@@ -1220,17 +1397,15 @@ void criterion9_dpi_monitors() {
     for (const MonitorInfo& monitor : monitors) {
         if (monitor.primary) continue;
         any_secondary = true;
-        any_ran = true;
         ::SetWindowPos(g_target, HWND_TOP, monitor.rect.left + 120, monitor.rect.top + 100, 0,
                        0, SWP_NOSIZE | SWP_NOACTIVATE);
         pump_and_wait(300);
-        bool ran_ok = probe_and_check_pixels(
+        Status sub = probe_and_check_pixels(
             std::format("9b secondary monitor ({}x{} @{}dpi)",
                         monitor.rect.right - monitor.rect.left,
                         monitor.rect.bottom - monitor.rect.top, monitor.dpi));
-        any_fail = any_fail || !ran_ok;
         sub_results += std::format("9b@({},{}):{} ", monitor.rect.left, monitor.rect.top,
-                                   ran_ok ? "ok" : "FAIL");
+                                   aggregate(sub));
     }
     if (!any_secondary) {
         record("9b secondary monitor", Status::Skip, "single-monitor environment");
@@ -1238,9 +1413,9 @@ void criterion9_dpi_monitors() {
 
     ::SetWindowPos(g_target, HWND_TOP, original.left, original.top, 0, 0,
                    SWP_NOSIZE | SWP_NOACTIVATE);
-    ::Sleep(200);
+    pump_and_wait(200);
 
-    record(name, any_fail ? Status::Fail : (any_ran ? Status::Pass : Status::Skip),
+    record(name, any_fail ? Status::Fail : (any_pass ? Status::Pass : Status::Skip),
            std::format("monitors: {} | {}", monitor_desc, sub_results));
 }
 
@@ -1322,9 +1497,12 @@ void criterion10_dim_spotlight() {
     bool inside_ok = std::abs(spotlight_inside_after.r - spotlight_inside_before.r) <= 10;
     bool outside_ok = spotlight_outside_after.luminance < outside_before.luminance * 0.85;
 
-    record(name, dim_ok && border_visible && inside_ok && outside_ok ? Status::Pass : Status::Fail,
-           std::format("{} | spotlight: border {}, target untouched {}, outside darkened {}",
-                       message, border_visible, inside_ok, outside_ok));
+    std::string message10 =
+        std::format("{} | spotlight: border {}, target untouched {}, outside darkened {}", message,
+                    border_visible, inside_ok, outside_ok);
+    bool ok10 = dim_ok && border_visible && inside_ok && outside_ok;
+    Status verdict10 = ok10 ? Status::Pass : pixel_verdict(hole, message10);
+    record(name, verdict10, message10);
 }
 
 // --------------------------------------------------------------------------
@@ -1363,9 +1541,11 @@ void criterion11_wait_visible() {
     ::Sleep(300);
 
     bool ok = code == 0 && visible_at_exit && holder_up;
-    record(name, ok ? Status::Pass : Status::Fail,
-           std::format("exit {}; overlay composited at CLI exit: {}; holder window up: {}",
-                       code, visible_at_exit, holder_up));
+    std::string message11 =
+        std::format("exit {}; overlay composited at CLI exit: {}; holder window up: {}", code,
+                    visible_at_exit, holder_up);
+    Status verdict11 = ok ? Status::Pass : pixel_verdict(oracle, message11);
+    record(name, verdict11, message11);
 }
 
 // bonus — label chip rendering
@@ -1413,9 +1593,12 @@ void bonus_label_chip() {
         diagnostic = std::format("; max chip-area coloured pixels: {} (need 20) over {} samples",
                                  best_hits, samples);
     }
-    record(name, chip_found ? Status::Pass : Status::Fail,
-           chip_found ? "label chip pixels found above the box"
-                      : "label chip pixels not found above the box" + diagnostic);
+    std::string message_b1 = chip_found ? "label chip pixels found above the box"
+                                        : "label chip pixels not found above the box" + diagnostic;
+    // The chip lives in the band just above the rect — inside the target window.
+    const RECT band{edit_rect.left, edit_rect.top - 44, edit_rect.right, edit_rect.top};
+    Status verdict_b1 = chip_found ? Status::Pass : pixel_verdict(band, message_b1);
+    record(name, verdict_b1, message_b1);
 }
 
 // --------------------------------------------------------------------------
@@ -1461,12 +1644,14 @@ bool create_target_window() {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::println(stderr, "usage: acceptance_tests <path\\to\\highlight-cli.exe> [criteria-filter]");
+        std::println(stderr,
+                     "usage: acceptance_tests <path\\to\\highlight-cli.exe> [exact-criteria-key]\n"
+                     "keys: 1 2 3 5 6 7 8 9 10 11 B (exact match; omit for all)");
         return 2;
     }
     g_tool_path = widen(argv[1]);
     const std::string filter = argc >= 3 ? argv[2] : "";
-    enable_per_monitor_v2();
+    const bool pmv2 = enable_per_monitor_v2();
     run_tool(L"--clear"); // never inherit someone else's overlay
 
     if (!create_target_window()) {
@@ -1539,10 +1724,12 @@ int main(int argc, char** argv) {
                      return format_rect(rect);
                  }());
     std::println("tool: {}", narrow(g_tool_path));
+    std::println("dpi awareness: per-monitor v2={}", pmv2);
     std::println("");
 
     auto maybe = [&](const char* key, void (*fn)()) {
-        if (filter.empty() || std::string(key).find(filter) != std::string::npos) fn();
+        // Exact key match: a substring filter made "1" run "10" and "11".
+        if (filter.empty() || filter == key) fn();
     };
     maybe("1", criterion1_probe_accuracy);
     maybe("2", criterion2_exit_codes);

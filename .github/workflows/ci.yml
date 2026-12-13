@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly drift check: the pinned MSVC toolset failing to resolve is worth
+  # noticing before it blocks a real change.
+  schedule:
+    - cron: "0 6 * * 1"
 
 jobs:
   windows:
@@ -44,6 +48,11 @@ jobs:
 
       - name: Unit tests (selector grammar)
         run: ctest --test-dir build -C Release --output-on-failure -R selector_tests
+
+      # Pins the argv contract an external consumer builds against: every
+      # accepted form exits 0, bad input keeps its documented exit code.
+      - name: CLI contract tests
+        run: ctest --test-dir build -C Release --output-on-failure -R contract_tests
 
       # The automated subset of the acceptance criteria. Each criterion skips
       # itself (never fails) when the runner cannot exercise it: no ffmpeg for
