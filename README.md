@@ -268,7 +268,8 @@ pixel data, never "looks right":
 
 | # | criterion | how it is checked |
 |---|---|---|
-| 1 | `--probe --json` rect within 2px | self-created target window (`GetWindowRect` oracle): measured 0px. Plus a real-app check against Notepad (unique-title document, containment + hit-test). |
+| 1 | `--probe --json` rect within 2px | self-created target window (`GetWindowRect` oracle): measured 0px |
+| 1b | probe accuracy against a real app | Notepad's editor (`Document` on Win11, `Edit` on classic) with a unique-title document: containment in the matched window + occlusion-proof centre mapping (`ChildWindowFromPointEx`). Environment-gated — **skips** on hosts without Notepad (Windows Server images), never fails on availability |
 | 2 | probe distinguishes exit 3 vs 4 | exit codes + `[no-window]`/`[no-element]` diagnostics + `--json` `kind` field + per-step "matched 0" output |
 | 3 | border colour at expected coordinates while up | GDI capture (`SRCCOPY\|CAPTUREBLT`) at the rect's four edge midpoints, exact colour at full opacity. Bonus: same for the default `glow` core. |
 | 4 | gone after `--duration` | re-capture after the process exits: colour absent |
